@@ -1,0 +1,2398 @@
+bash -lc '
+set -euo pipefail
+
+REPO="aihub"
+rm -rf "$REPO"
+mkdir -p "$REPO"
+cd "$REPO"
+
+# ---------- root ----------
+cat > package.json <<'"'"'JSON'"'"'
+{
+  "name": "aihub",
+  "private": true,
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "dev": "turbo dev",
+    "build": "turbo build",
+    "db:migrate": "dotenv -e .env -- npx prisma migrate dev",
+    "db:seed": "dotenv -e .env -- npx prisma db seed",
+    "prisma:gen": "dotenv -e .env -- npx prisma generate"
+  },
+  "devDependencies": {
+    "dotenv-cli": "^7.4.2",
+    "prisma": "^5.22.0",
+    "tsx": "^4.19.2",
+    "turbo": "^2.3.3",
+    "typescript": "^5.6.3"
+  },
+  "dependencies": {
+    "@prisma/client": "^5.22.0"
+  },
+  "prisma": {
+    "seed": "tsx prisma/seed.ts"
+  }
+}
+JSON
+
+cat > turbo.json <<'"'"'JSON'"'"'
+{
+  "pipeline": {
+    "dev": { "cache": false, "persistent": true },
+    "build": { "dependsOn": ["^build"], "outputs": ["dist/**", ".next/**"] }
+  }
+}
+JSON
+
+cat > .env.example <<'"'"'EOF'"'"'
+DATABASE_URL="postgresql://postgres:postgres@localhost:5432/aihub?schema=public"
+REDIS_URL="redis://localhost:6379"
+
+JWT_SECRET="change-me-super-long"
+JWT_EXPIRES_IN="7d"
+
+S3_ENDPOINT="http://localhost:9000"
+S3_REGION="us-east-1"
+S3_BUCKET="aihub"
+S3_ACCESS_KEY="minioadmin"
+S3_SECRET_KEY="minioadmin"
+S3_PUBLIC_BASE_URL="http://localhost:9000/aihub"
+
+OPENAI_API_KEY="YOUR_KEY"
+OPENAI_MODEL_DEFAULT="gpt-4o-mini"
+
+STRIPE_SECRET_KEY="sk_test_..."
+STRIPE_WEBHOOK_SECRET="whsec_..."
+STRIPE_PRICE_PRO_SEAT="price_..."
+STRIPE_PRICE_BUSINESS_SEAT="price_..."
+STRIPE_PRICE_METERED_1K_TOKENS="price_..."
+
+WEB_ORIGIN="http://localhost:3000"
+API_ORIGIN="http://localhost:4000"
+EOF
+
+cat > README.md <<'"'"'EOF'"'"'
+# OmniAI Hub (Web + Mobile + API)
+
+## Quickstart
+1) Copy `.env.example` to `.env` and fill keys
+2) Start infra:
+   docker compose -f infra/docker-compose.yml up -d
+3) Install:
+   npm i
+4) Prisma:
+   npm run prisma:gen
+   npm run db:migrate
+   npm run db:seed
+5) Dev:
+   npm run dev
+
+## Services
+- Web: http://localhost:3000
+- API: http://localhost:4000
+- Mobile: Expo (apps/mobile)
+EOF
+
+# ---------- infra ----------
+mkdir -p infra
+cat > infra/docker-compose.yml <<'"'"'YAML'"'"'
+version: "3.9"
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: aihub
+    ports: ["5432:5432"]
+    volumes: [ "pgdata:/var/lib/postgresql/data" ]
+
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes: [ "miniodata:/data" ]
+
+volumes:
+  pgdata:
+  miniodata:
+YAML
+
+# ---------- shared ----------
+mkdir -p packages/shared/src
+cat > packages/shared/package.json <<'"'"'JSON'"'"'
+{
+  "name": "@aihub/shared",
+  "version": "0.0.1",
+  "main": "src/index.ts",
+  "type": "module"
+}
+JSON
+
+cat > packages/shared/src/appSpec.ts <<'"'"'TS'"'"'
+export type FieldType = "text" | "textarea" | "select" | "toggle" | "number" | "url" | "file";
+
+export type InputField = {
+  name: string;
+  label: string;
+  type: FieldType;
+  required?: boolean;
+  placeholder?: string;
+  options?: string[];
+  min?: number;
+  max?: number;
+};
+
+export type AppInputSchema = { fields: InputField[] };
+
+export type WorkflowStep =
+  | { type: "llm_generate"; promptTemplate: string; model?: string; provider?: "openai"; stream?: boolean; outputKey: string }
+  | { type: "scrape_url"; urlField: string; outputKey: string }
+  | { type: "extract_pdf_text"; fileField: string; outputKey: string };
+
+export type AppWorkflow = { steps: WorkflowStep[] };
+
+export type OutputSchema =
+  | { type: "text"; primaryKey: string }
+  | { type: "json"; primaryKey: string };
+
+export type ProviderDefaults = { provider: "openai"; model: string };
+
+export type AppVersionSpec = {
+  inputSchema: AppInputSchema;
+  workflow: AppWorkflow;
+  outputSchema: OutputSchema;
+  providerDefaults: ProviderDefaults;
+};
+TS
+
+cat > packages/shared/src/index.ts <<'"'"'TS'"'"'
+export * from "./appSpec";
+TS
+
+# ---------- prisma ----------
+mkdir -p prisma
+cat > prisma/schema.prisma <<'"'"'PRISMA'"'"'
+generator client { provider = "prisma-client-js" }
+datasource db { provider = "postgresql" url = env("DATABASE_URL") }
+
+enum Role { USER ADMIN }
+enum RunStatus { QUEUED RUNNING COMPLETED FAILED CANCELED }
+enum ArtifactType { TEXT JSON FILE URL }
+
+enum Plan { FREE PRO BUSINESS ENTERPRISE }
+enum SubscriptionStatus { inactive active past_due canceled }
+enum BillingMode { CREDITS METERED HYBRID }
+enum MembershipRole { OWNER ADMIN MEMBER }
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  passwordHash  String?
+  role          Role     @default(USER)
+  plan          String   @default("FREE")
+  credits       Int      @default(100)
+  defaultOrgId  String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  runs          Run[]
+  projects      Project[]
+  creditLedger  CreditLedger[]
+  memberships   Membership[]
+  defaultOrg    Organization? @relation(fields: [defaultOrgId], references: [id])
+}
+
+model Organization {
+  id          String   @id @default(uuid())
+  name        String
+  slug        String   @unique
+  ownerId     String
+  plan        Plan     @default(FREE)
+  billingMode BillingMode @default(CREDITS)
+  seats       Int      @default(1)
+  createdAt   DateTime @default(now())
+
+  owner       User     @relation(fields: [ownerId], references: [id])
+  members     Membership[]
+  subscription OrgSubscription?
+  tenant      Tenant?
+}
+
+model Membership {
+  id        String          @id @default(uuid())
+  orgId     String
+  userId    String
+  role      MembershipRole  @default(MEMBER)
+  createdAt DateTime        @default(now())
+
+  org       Organization    @relation(fields: [orgId], references: [id])
+  user      User            @relation(fields: [userId], references: [id])
+
+  @@unique([orgId, userId])
+}
+
+model OrgSubscription {
+  id                   String             @id @default(uuid())
+  orgId                String             @unique
+  stripeCustomerId     String?
+  stripeSubscriptionId String?
+  status               SubscriptionStatus @default(inactive)
+  billingMode          BillingMode        @default(CREDITS)
+  priceId              String?
+  meteredPriceId       String?
+  couponId             String?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  org                  Organization       @relation(fields: [orgId], references: [id])
+}
+
+model Tenant {
+  id          String   @id @default(uuid())
+  orgId       String   @unique
+  brandName   String
+  domain      String?  @unique
+  logoUrl     String?
+  primaryColor String?
+  createdAt   DateTime @default(now())
+
+  org         Organization @relation(fields: [orgId], references: [id])
+}
+
+model App {
+  id          String   @id @default(uuid())
+  slug        String   @unique
+  name        String
+  category    String
+  description String
+  icon        String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  versions    AppVersion[]
+  runs        Run[]
+}
+
+model AppVersion {
+  id               String   @id @default(uuid())
+  appId            String
+  versionNumber    Int
+  inputSchema      Json
+  workflow         Json
+  outputSchema     Json
+  providerDefaults Json
+  createdAt        DateTime @default(now())
+
+  app              App      @relation(fields: [appId], references: [id])
+  runs             Run[]
+
+  @@unique([appId, versionNumber])
+}
+
+model Run {
+  id           String    @id @default(uuid())
+  userId       String
+  appId        String
+  appVersionId String
+  status       RunStatus @default(QUEUED)
+  inputData    Json
+  costEstimate Int       @default(0)
+  costActual   Int       @default(0)
+  error        String?
+  createdAt    DateTime  @default(now())
+  completedAt  DateTime?
+
+  user         User      @relation(fields: [userId], references: [id])
+  app          App       @relation(fields: [appId], references: [id])
+  appVersion   AppVersion @relation(fields: [appVersionId], references: [id])
+  steps        RunStep[]
+  artifacts    Artifact[]
+  projectItems ProjectItem[]
+}
+
+model RunStep {
+  id         String   @id @default(uuid())
+  runId      String
+  stepType   String
+  provider   String?
+  model      String?
+  tokensUsed Int      @default(0)
+  cost       Int      @default(0)
+  durationMs Int      @default(0)
+  createdAt  DateTime @default(now())
+
+  run        Run      @relation(fields: [runId], references: [id])
+}
+
+model Artifact {
+  id        String       @id @default(uuid())
+  runId     String
+  type      ArtifactType
+  content   String
+  metadata  Json?
+  createdAt DateTime     @default(now())
+
+  run       Run          @relation(fields: [runId], references: [id])
+}
+
+model Project {
+  id        String   @id @default(uuid())
+  userId    String
+  name      String
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id])
+  items     ProjectItem[]
+}
+
+model ProjectItem {
+  id        String   @id @default(uuid())
+  projectId String
+  runId     String
+  createdAt DateTime @default(now())
+
+  project   Project  @relation(fields: [projectId], references: [id])
+  run       Run      @relation(fields: [runId], references: [id])
+
+  @@unique([projectId, runId])
+}
+
+model CreditLedger {
+  id        String   @id @default(uuid())
+  userId    String
+  amount    Int
+  reason    String
+  createdAt DateTime @default(now())
+
+  user      User     @relation(fields: [userId], references: [id])
+}
+
+model UsageEvent {
+  id           String   @id @default(uuid())
+  orgId        String?
+  userId       String
+  runId        String?
+  appSlug      String
+  provider     String
+  model        String?
+  tokens       Int      @default(0)
+  seconds      Int      @default(0)
+  credits      Int      @default(0)
+  costUsdMicros Int     @default(0)
+  createdAt    DateTime @default(now())
+
+  org          Organization? @relation(fields: [orgId], references: [id])
+  user         User      @relation(fields: [userId], references: [id])
+}
+
+model WebhookEvent {
+  id         String   @id @default(uuid())
+  provider   String
+  type       String
+  stripeId   String?  @unique
+  payload    Json
+  createdAt  DateTime @default(now())
+}
+PRISMA
+
+cat > prisma/seed.ts <<'"'"'TS'"'"'
+import { PrismaClient } from "@prisma/client";
+import bcrypt from "bcryptjs";
+
+const prisma = new PrismaClient();
+
+async function main() {
+  const adminPass = await bcrypt.hash("admin1234", 10);
+
+  const admin = await prisma.user.upsert({
+    where: { email: "admin@omni.local" },
+    update: {},
+    create: { email: "admin@omni.local", passwordHash: adminPass, role: "ADMIN", plan: "ADMIN", credits: 999999 }
+  });
+
+  const org = await prisma.organization.create({
+    data: {
+      name: "OmniAI",
+      slug: "omniai",
+      ownerId: admin.id,
+      plan: "FREE",
+      billingMode: "CREDITS",
+      seats: 1,
+      members: { create: { userId: admin.id, role: "OWNER" } },
+      tenant: { create: { brandName: "OmniAI Hub", domain: null, primaryColor: "#111111" } }
+    }
+  });
+
+  await prisma.user.update({ where: { id: admin.id }, data: { defaultOrgId: org.id } });
+
+  const apps = [
+    {
+      slug: "blog-post",
+      name: "Blog Post Generator",
+      category: "Writing",
+      description: "Generate a blog post from a topic, tone, and length."
+    },
+    {
+      slug: "cold-email",
+      name: "Cold Email",
+      category: "Business",
+      description: "Write a concise cold outreach email with subject + body."
+    }
+  ];
+
+  for (const a of apps) {
+    const app = await prisma.app.upsert({
+      where: { slug: a.slug },
+      update: { name: a.name, category: a.category, description: a.description, isActive: true },
+      create: { slug: a.slug, name: a.name, category: a.category, description: a.description, isActive: true }
+    });
+
+    const inputSchema =
+      a.slug === "blog-post"
+        ? {
+            fields: [
+              { name: "topic", label: "Topic", type: "text", required: true },
+              { name: "tone", label: "Tone", type: "select", options: ["Professional", "Casual", "Funny"], required: true },
+              { name: "length", label: "Length", type: "select", options: ["Short", "Medium", "Long"], required: true }
+            ]
+          }
+        : {
+            fields: [
+              { name: "product", label: "Product/Service", type: "text", required: true },
+              { name: "prospect", label: "Prospect", type: "text", required: true },
+              { name: "value", label: "Value proposition", type: "textarea", required: true }
+            ]
+          };
+
+    const workflow =
+      a.slug === "blog-post"
+        ? {
+            steps: [
+              {
+                type: "llm_generate",
+                outputKey: "result",
+                promptTemplate:
+                  "Write a {{length}} {{tone}} blog post about: {{topic}}. Include title, headings, bullets where useful, and a conclusion."
+              }
+            ]
+          }
+        : {
+            steps: [
+              {
+                type: "llm_generate",
+                outputKey: "result",
+                promptTemplate:
+                  "Write a cold email to {{prospect}} offering {{product}}. Value: {{value}}. Return: Subject + Body. Keep under 150 words."
+              }
+            ]
+          };
+
+    await prisma.appVersion.upsert({
+      where: { appId_versionNumber: { appId: app.id, versionNumber: 1 } },
+      update: {},
+      create: {
+        appId: app.id,
+        versionNumber: 1,
+        inputSchema: inputSchema as any,
+        workflow: workflow as any,
+        outputSchema: { type: "text", primaryKey: "result" } as any,
+        providerDefaults: { provider: "openai", model: process.env.OPENAI_MODEL_DEFAULT ?? "gpt-4o-mini" } as any
+      }
+    });
+  }
+}
+
+main().finally(() => prisma.$disconnect());
+TS
+
+# ---------- API ----------
+mkdir -p apps/api/src/{modules/{prisma,auth,apps,ai,queue,runs,projects,billing,orgs,analytics,tenant,health,admin},middleware}
+
+cat > apps/api/package.json <<'"'"'JSON'"'"'
+{
+  "name": "@aihub/api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch --loader ts-node/esm src/main.ts",
+    "start": "node --loader ts-node/esm src/main.ts"
+  },
+  "dependencies": {
+    "@nestjs/common": "^10.4.8",
+    "@nestjs/core": "^10.4.8",
+    "@nestjs/jwt": "^10.2.0",
+    "@nestjs/passport": "^10.0.3",
+    "@nestjs/platform-express": "^10.4.8",
+    "@prisma/client": "^5.22.0",
+    "bcryptjs": "^2.4.3",
+    "bullmq": "^5.25.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "openai": "^4.86.1",
+    "passport": "^0.7.0",
+    "passport-jwt": "^4.0.1",
+    "stripe": "^16.12.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.6.3",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/passport-jwt": "^4.0.1"
+  }
+}
+JSON
+
+cat > apps/api/tsconfig.json <<'"'"'JSON'"'"'
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true
+  }
+}
+JSON
+
+# main.ts (raw body for stripe)
+cat > apps/api/src/main.ts <<'"'"'TS'"'"'
+import "dotenv/config";
+import { NestFactory } from "@nestjs/core";
+import { AppModule } from "./app.module";
+import cors from "cors";
+import express from "express";
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule, { bodyParser: false });
+  app.use(cors({ origin: process.env.WEB_ORIGIN, credentials: true }));
+  app.use("/billing/webhook", express.raw({ type: "application/json" }));
+  app.use(express.json({ limit: "2mb" }));
+  await app.listen(4000);
+  console.log("API on http://localhost:4000");
+}
+
+bootstrap();
+TS
+
+# Minimal AppModule importing everything we defined
+cat > apps/api/src/app.module.ts <<'"'"'TS'"'"'
+import { Module, MiddlewareConsumer } from "@nestjs/common";
+import { PrismaModule } from "./modules/prisma/prisma.module";
+import { AuthModule } from "./modules/auth/auth.module";
+import { AppsModule } from "./modules/apps/apps.module";
+import { AiModule } from "./modules/ai/ai.module";
+import { QueueModule } from "./modules/queue/queue.module";
+import { RunsModule } from "./modules/runs/runs.module";
+import { ProjectsModule } from "./modules/projects/projects.module";
+import { BillingModule } from "./modules/billing/billing.module";
+import { OrgsModule } from "./modules/orgs/orgs.module";
+import { AnalyticsModule } from "./modules/analytics/analytics.module";
+import { TenantModule } from "./modules/tenant/tenant.module";
+import { HealthModule } from "./modules/health/health.module";
+import { AdminModule } from "./modules/admin/admin.module";
+import { TenantMiddleware } from "./middleware/tenant.middleware";
+
+@Module({
+  imports: [
+    PrismaModule,
+    AuthModule,
+    AppsModule,
+    AiModule,
+    QueueModule,
+    BillingModule,
+    RunsModule,
+    ProjectsModule,
+    OrgsModule,
+    AnalyticsModule,
+    TenantModule,
+    HealthModule,
+    AdminModule
+  ]
+})
+export class AppModule {
+  configure(consumer: MiddlewareConsumer) {
+    consumer.apply(TenantMiddleware).forRoutes("*");
+  }
+}
+TS
+
+# ---- Prisma module
+cat > apps/api/src/modules/prisma/prisma.module.ts <<'"'"'TS'"'"'
+import { Global, Module } from "@nestjs/common";
+import { PrismaService } from "./prisma.service";
+@Global()
+@Module({ providers: [PrismaService], exports: [PrismaService] })
+export class PrismaModule {}
+TS
+
+cat > apps/api/src/modules/prisma/prisma.service.ts <<'"'"'TS'"'"'
+import { Injectable, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
+import { PrismaClient } from "@prisma/client";
+
+@Injectable()
+export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+  async onModuleInit() { await this.$connect(); }
+  async onModuleDestroy() { await this.$disconnect(); }
+}
+TS
+
+# ---- Tenant middleware + module/controller
+cat > apps/api/src/middleware/tenant.middleware.ts <<'"'"'TS'"'"'
+import { Injectable, NestMiddleware } from "@nestjs/common";
+import type { Request, Response, NextFunction } from "express";
+import { PrismaService } from "../modules/prisma/prisma.service";
+
+declare module "express-serve-static-core" {
+  interface Request {
+    tenantOrgId?: string | null;
+    tenant?: { brandName: string; logoUrl?: string | null; primaryColor?: string | null } | null;
+  }
+}
+
+@Injectable()
+export class TenantMiddleware implements NestMiddleware {
+  constructor(private prisma: PrismaService) {}
+  async use(req: Request, _res: Response, next: NextFunction) {
+    const host = (req.headers.host || "").split(":")[0]?.toLowerCase();
+    if (!host || host.includes("localhost") || host.endsWith(".local")) {
+      req.tenantOrgId = null; req.tenant = null; return next();
+    }
+    const tenant = await this.prisma.tenant.findUnique({ where: { domain: host }, include: { org: true } });
+    if (!tenant) { req.tenantOrgId = null; req.tenant = null; return next(); }
+    req.tenantOrgId = tenant.orgId;
+    req.tenant = { brandName: tenant.brandName, logoUrl: tenant.logoUrl, primaryColor: tenant.primaryColor };
+    return next();
+  }
+}
+TS
+
+cat > apps/api/src/modules/tenant/tenant.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { TenantController } from "./tenant.controller";
+@Module({ controllers: [TenantController] })
+export class TenantModule {}
+TS
+
+cat > apps/api/src/modules/tenant/tenant.controller.ts <<'"'"'TS'"'"'
+import { Controller, Get, Req } from "@nestjs/common";
+@Controller("tenant")
+export class TenantController {
+  @Get() get(@Req() req: any) { return req.tenant ?? null; }
+}
+TS
+
+# ---- Health
+cat > apps/api/src/modules/health/health.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { HealthController } from "./health.controller";
+@Module({ controllers: [HealthController] })
+export class HealthModule {}
+TS
+
+cat > apps/api/src/modules/health/health.controller.ts <<'"'"'TS'"'"'
+import { Controller, Get } from "@nestjs/common";
+@Controller("health")
+export class HealthController { @Get() ok() { return { ok: true, service: "api" }; } }
+TS
+
+# ---- Auth
+cat > apps/api/src/modules/auth/auth.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { JwtModule } from "@nestjs/jwt";
+import { PassportModule } from "@nestjs/passport";
+import { AuthService } from "./auth.service";
+import { AuthController } from "./auth.controller";
+import { JwtStrategy } from "./jwt.strategy";
+
+@Module({
+  imports: [
+    PassportModule,
+    JwtModule.register({ secret: process.env.JWT_SECRET!, signOptions: { expiresIn: process.env.JWT_EXPIRES_IN ?? "7d" } })
+  ],
+  providers: [AuthService, JwtStrategy],
+  controllers: [AuthController],
+  exports: [AuthService]
+})
+export class AuthModule {}
+TS
+
+cat > apps/api/src/modules/auth/auth.service.ts <<'"'"'TS'"'"'
+import { ForbiddenException, Injectable } from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+import bcrypt from "bcryptjs";
+import { JwtService } from "@nestjs/jwt";
+
+@Injectable()
+export class AuthService {
+  constructor(private prisma: PrismaService, private jwt: JwtService) {}
+
+  async register(email: string, password: string) {
+    const exists = await this.prisma.user.findUnique({ where: { email } });
+    if (exists) throw new ForbiddenException("Email already in use");
+    const passwordHash = await bcrypt.hash(password, 10);
+    const user = await this.prisma.user.create({ data: { email, passwordHash, credits: 100, plan: "FREE" } });
+    // create personal org
+    const org = await this.prisma.organization.create({
+      data: { name: email.split("@")[0], slug: `org-${user.id.slice(0,8)}`, ownerId: user.id, seats: 1, plan: "FREE", billingMode: "CREDITS",
+        members: { create: { userId: user.id, role: "OWNER" } } }
+    });
+    await this.prisma.user.update({ where: { id: user.id }, data: { defaultOrgId: org.id } });
+    return this.sign(user.id, user.email, user.role);
+  }
+
+  async login(email: string, password: string) {
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (!user?.passwordHash) throw new ForbiddenException("Invalid credentials");
+    const ok = await bcrypt.compare(password, user.passwordHash);
+    if (!ok) throw new ForbiddenException("Invalid credentials");
+    return this.sign(user.id, user.email, user.role);
+  }
+
+  sign(userId: string, email: string, role: string) {
+    const token = this.jwt.sign({ sub: userId, email, role });
+    return { token };
+  }
+}
+TS
+
+cat > apps/api/src/modules/auth/auth.controller.ts <<'"'"'TS'"'"'
+import { Body, Controller, Post } from "@nestjs/common";
+import { AuthService } from "./auth.service";
+import { z } from "zod";
+
+const RegisterSchema = z.object({ email: z.string().email(), password: z.string().min(8) });
+const LoginSchema = z.object({ email: z.string().email(), password: z.string().min(8) });
+
+@Controller("auth")
+export class AuthController {
+  constructor(private auth: AuthService) {}
+  @Post("register") async register(@Body() body: any) {
+    const { email, password } = RegisterSchema.parse(body);
+    return this.auth.register(email, password);
+  }
+  @Post("login") async login(@Body() body: any) {
+    const { email, password } = LoginSchema.parse(body);
+    return this.auth.login(email, password);
+  }
+}
+TS
+
+cat > apps/api/src/modules/auth/jwt.strategy.ts <<'"'"'TS'"'"'
+import { Injectable } from "@nestjs/common";
+import { PassportStrategy } from "@nestjs/passport";
+import { ExtractJwt, Strategy } from "passport-jwt";
+
+@Injectable()
+export class JwtStrategy extends PassportStrategy(Strategy) {
+  constructor() {
+    super({ jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(), secretOrKey: process.env.JWT_SECRET! });
+  }
+  validate(payload: any) { return { id: payload.sub, email: payload.email, role: payload.role }; }
+}
+TS
+
+cat > apps/api/src/modules/auth/auth.guard.ts <<'"'"'TS'"'"'
+import { Injectable } from "@nestjs/common";
+import { AuthGuard } from "@nestjs/passport";
+@Injectable()
+export class JwtAuthGuard extends AuthGuard("jwt") {}
+TS
+
+cat > apps/api/src/modules/auth/role.guard.ts <<'"'"'TS'"'"'
+import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from "@nestjs/common";
+export function requireRole(role: "ADMIN") {
+  @Injectable()
+  class RoleGuard implements CanActivate {
+    canActivate(ctx: ExecutionContext) {
+      const req = ctx.switchToHttp().getRequest();
+      if (req.user?.role !== role) throw new ForbiddenException("Forbidden");
+      return true;
+    }
+  }
+  return RoleGuard;
+}
+TS
+
+# ---- Apps module
+cat > apps/api/src/modules/apps/apps.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { AppsController } from "./apps.controller";
+import { AppsService } from "./apps.service";
+@Module({ controllers: [AppsController], providers: [AppsService] })
+export class AppsModule {}
+TS
+
+cat > apps/api/src/modules/apps/apps.controller.ts <<'"'"'TS'"'"'
+import { Controller, Get, Param } from "@nestjs/common";
+import { AppsService } from "./apps.service";
+@Controller("apps")
+export class AppsController {
+  constructor(private apps: AppsService) {}
+  @Get() list() { return this.apps.list(); }
+  @Get(":slug") get(@Param("slug") slug: string) { return this.apps.get(slug); }
+  @Get(":slug/latest") latest(@Param("slug") slug: string) { return this.apps.latestVersion(slug); }
+}
+TS
+
+cat > apps/api/src/modules/apps/apps.service.ts <<'"'"'TS'"'"'
+import { Injectable, NotFoundException } from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+
+@Injectable()
+export class AppsService {
+  constructor(private prisma: PrismaService) {}
+  list() { return this.prisma.app.findMany({ where: { isActive: true }, select: { slug: true, name: true, category: true, description: true, icon: true } }); }
+  async get(slug: string) {
+    const app = await this.prisma.app.findUnique({ where: { slug }, select: { slug: true, name: true, category: true, description: true, icon: true, isActive: true } });
+    if (!app || !app.isActive) throw new NotFoundException();
+    return app;
+  }
+  async latestVersion(slug: string) {
+    const app = await this.prisma.app.findUnique({ where: { slug }, include: { versions: true } });
+    if (!app || !app.isActive) throw new NotFoundException();
+    const latest = [...app.versions].sort((a,b)=>b.versionNumber-a.versionNumber)[0];
+    if (!latest) throw new NotFoundException();
+    return { app: { slug: app.slug, name: app.name, category: app.category, description: app.description, icon: app.icon },
+      version: { id: latest.id, versionNumber: latest.versionNumber, inputSchema: latest.inputSchema, outputSchema: latest.outputSchema } };
+  }
+}
+TS
+
+# ---- AI module
+cat > apps/api/src/modules/ai/ai.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { AiService } from "./ai.service";
+@Module({ providers: [AiService], exports: [AiService] })
+export class AiModule {}
+TS
+
+cat > apps/api/src/modules/ai/ai.service.ts <<'"'"'TS'"'"'
+import { Injectable } from "@nestjs/common";
+import OpenAI from "openai";
+@Injectable()
+export class AiService {
+  private openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
+  interpolate(tpl: string, vars: Record<string, any>) {
+    return tpl.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, key) => (vars[key] ?? "").toString());
+  }
+  async llmGenerate(prompt: string, model: string) {
+    const resp = await this.openai.chat.completions.create({
+      model,
+      messages: [{ role: "user", content: prompt }],
+      temperature: 0.7
+    });
+    const text = resp.choices[0]?.message?.content ?? "";
+    const tokens = resp.usage?.total_tokens ?? 0;
+    return { text, tokens };
+  }
+}
+TS
+
+# ---- Queue (placeholder)
+cat > apps/api/src/modules/queue/queue.module.ts <<'"'"'TS'"'"'
+import { Global, Module } from "@nestjs/common";
+@Global()
+@Module({ providers: [], exports: [] })
+export class QueueModule {}
+TS
+
+# ---- Orgs module (already included earlier; minimal create/list/set default)
+cat > apps/api/src/modules/orgs/orgs.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { OrgsController } from "./orgs.controller";
+import { OrgsService } from "./orgs.service";
+@Module({ controllers: [OrgsController], providers: [OrgsService] })
+export class OrgsModule {}
+TS
+
+cat > apps/api/src/modules/orgs/orgs.controller.ts <<'"'"'TS'"'"'
+import { Body, Controller, Get, Param, Post, Put, Req, UseGuards } from "@nestjs/common";
+import { JwtAuthGuard } from "../auth/auth.guard";
+import { OrgsService } from "./orgs.service";
+import { z } from "zod";
+
+const CreateOrg = z.object({ name: z.string().min(2), slug: z.string().min(2) });
+const AddMember = z.object({ email: z.string().email(), role: z.enum(["OWNER","ADMIN","MEMBER"]).optional() });
+const SetSeats = z.object({ seats: z.number().int().min(1).max(500) });
+const SetBillingMode = z.object({ billingMode: z.enum(["CREDITS","METERED","HYBRID"]) });
+
+@Controller("orgs")
+@UseGuards(JwtAuthGuard)
+export class OrgsController {
+  constructor(private orgs: OrgsService) {}
+  @Get() myOrgs(@Req() req: any) { return this.orgs.listForUser(req.user.id); }
+  @Post() create(@Req() req: any, @Body() body: any) { const data = CreateOrg.parse(body); return this.orgs.create(req.user.id, data); }
+  @Get(":orgId") get(@Req() req: any, @Param("orgId") orgId: string) { return this.orgs.get(req.user.id, orgId); }
+  @Post(":orgId/members") add(@Req() req:any, @Param("orgId") orgId:string, @Body() body:any) { const d=AddMember.parse(body); return this.orgs.addMember(req.user.id, orgId, d.email, d.role ?? "MEMBER"); }
+  @Put(":orgId/seats") seats(@Req() req:any, @Param("orgId") orgId:string, @Body() body:any) { const d=SetSeats.parse(body); return this.orgs.setSeats(req.user.id, orgId, d.seats); }
+  @Put(":orgId/billing-mode") bm(@Req() req:any, @Param("orgId") orgId:string, @Body() body:any) { const d=SetBillingMode.parse(body); return this.orgs.setBillingMode(req.user.id, orgId, d.billingMode); }
+  @Put(":orgId/default") def(@Req() req:any, @Param("orgId") orgId:string) { return this.orgs.setDefaultOrg(req.user.id, orgId); }
+}
+TS
+
+cat > apps/api/src/modules/orgs/orgs.service.ts <<'"'"'TS'"'"'
+import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+import { BillingService } from "../billing/billing.service";
+
+@Injectable()
+export class OrgsService {
+  constructor(private prisma: PrismaService, private billing: BillingService) {}
+
+  async listForUser(userId: string) {
+    return this.prisma.membership.findMany({
+      where: { userId },
+      include: { org: { include: { subscription: true, tenant: true } } }
+    });
+  }
+
+  async create(userId: string, data: { name: string; slug: string }) {
+    const org = await this.prisma.organization.create({
+      data: {
+        name: data.name,
+        slug: data.slug,
+        ownerId: userId,
+        seats: 1,
+        plan: "FREE",
+        billingMode: "CREDITS",
+        members: { create: { userId, role: "OWNER" } }
+      }
+    });
+    await this.prisma.user.update({ where: { id: userId }, data: { defaultOrgId: org.id } });
+    return org;
+  }
+
+  async get(userId: string, orgId: string) {
+    const m = await this.prisma.membership.findUnique({ where: { orgId_userId: { orgId, userId } } });
+    if (!m) throw new ForbiddenException();
+    return this.prisma.organization.findUnique({
+      where: { id: orgId },
+      include: { members: { include: { user: { select: { email: true } } } }, subscription: true, tenant: true }
+    });
+  }
+
+  async addMember(requesterId: string, orgId: string, email: string, role: "OWNER" | "ADMIN" | "MEMBER") {
+    const requester = await this.prisma.membership.findUnique({ where: { orgId_userId: { orgId, userId: requesterId } } });
+    if (!requester || (requester.role !== "OWNER" && requester.role !== "ADMIN")) throw new ForbiddenException();
+
+    const org = await this.prisma.organization.findUnique({ where: { id: orgId } });
+    if (!org) throw new NotFoundException();
+
+    const count = await this.prisma.membership.count({ where: { orgId } });
+    if (count >= org.seats) throw new ForbiddenException("Seat limit reached");
+
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (!user) throw new NotFoundException("User not found (create account first)");
+
+    return this.prisma.membership.upsert({
+      where: { orgId_userId: { orgId, userId: user.id } },
+      update: { role },
+      create: { orgId, userId: user.id, role }
+    });
+  }
+
+  async setSeats(requesterId: string, orgId: string, seats: number) {
+    const requester = await this.prisma.membership.findUnique({ where: { orgId_userId: { orgId, userId: requesterId } } });
+    if (!requester || requester.role !== "OWNER") throw new ForbiddenException();
+
+    const memberCount = await this.prisma.membership.count({ where: { orgId } });
+    if (seats < memberCount) throw new ForbiddenException(`Cannot set seats below current members (${memberCount})`);
+
+    const updated = await this.prisma.organization.update({ where: { id: orgId }, data: { seats } });
+    await this.billing.updateSeatQuantity(orgId, seats);
+    return updated;
+  }
+
+  async setBillingMode(requesterId: string, orgId: string, billingMode: "CREDITS" | "METERED" | "HYBRID") {
+    const requester = await this.prisma.membership.findUnique({ where: { orgId_userId: { orgId, userId: requesterId } } });
+    if (!requester || requester.role !== "OWNER") throw new ForbiddenException();
+    return this.prisma.organization.update({ where: { id: orgId }, data: { billingMode } });
+  }
+
+  async setDefaultOrg(userId: string, orgId: string) {
+    const m = await this.prisma.membership.findUnique({ where: { orgId_userId: { orgId, userId } } });
+    if (!m) throw new ForbiddenException();
+    return this.prisma.user.update({ where: { id: userId }, data: { defaultOrgId: orgId } });
+  }
+}
+TS
+
+# ---- Billing (org checkout + webhook + metered usage)
+cat > apps/api/src/modules/billing/billing.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { BillingController } from "./billing.controller";
+import { BillingService } from "./billing.service";
+@Module({ controllers: [BillingController], providers: [BillingService], exports: [BillingService] })
+export class BillingModule {}
+TS
+
+cat > apps/api/src/modules/billing/billing.controller.ts <<'"'"'TS'"'"'
+import { Body, Controller, Get, Headers, Post, Req, UseGuards } from "@nestjs/common";
+import { JwtAuthGuard } from "../auth/auth.guard";
+import { BillingService } from "./billing.service";
+import { z } from "zod";
+
+const Checkout = z.object({
+  orgId: z.string().uuid(),
+  plan: z.enum(["PRO","BUSINESS"]),
+  seats: z.number().int().min(1).max(500),
+  billingMode: z.enum(["CREDITS","METERED","HYBRID"])
+});
+
+@Controller("billing")
+export class BillingController {
+  constructor(private billing: BillingService) {}
+
+  @Get("me")
+  @UseGuards(JwtAuthGuard)
+  me(@Req() req: any) { return this.billing.getBillingStatus(req.user.id); }
+
+  @Post("checkout-org")
+  @UseGuards(JwtAuthGuard)
+  checkoutOrg(@Req() req:any, @Body() body:any) {
+    const data = Checkout.parse(body);
+    return this.billing.createOrgCheckoutSession(req.user.id, data);
+  }
+
+  @Post("webhook")
+  webhook(@Req() req:any, @Headers("stripe-signature") sig: string) {
+    const rawBody: Buffer = req.body;
+    return this.billing.handleWebhook(sig, rawBody);
+  }
+}
+TS
+
+cat > apps/api/src/modules/billing/billing.service.ts <<'"'"'TS'"'"'
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import Stripe from "stripe";
+import { PrismaService } from "../prisma/prisma.service";
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, { apiVersion: "2024-06-20" as any });
+
+const SEAT_PRICE: Record<"PRO"|"BUSINESS", string> = {
+  PRO: process.env.STRIPE_PRICE_PRO_SEAT!,
+  BUSINESS: process.env.STRIPE_PRICE_BUSINESS_SEAT!
+};
+const METERED_PRICE_1K = process.env.STRIPE_PRICE_METERED_1K_TOKENS!;
+
+const PLAN_CREDITS: Record<"PRO"|"BUSINESS", number> = { PRO: 10000, BUSINESS: 50000 };
+
+@Injectable()
+export class BillingService {
+  constructor(private prisma: PrismaService) {}
+
+  async getBillingStatus(userId: string) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, include: { defaultOrg: { include: { subscription: true } } } });
+    if (!user) throw new NotFoundException();
+    return {
+      plan: user.plan,
+      credits: user.credits,
+      defaultOrg: user.defaultOrgId,
+      orgSubscriptionStatus: user.defaultOrg?.subscription?.status ?? "inactive",
+      orgBillingMode: user.defaultOrg?.billingMode ?? "CREDITS"
+    };
+  }
+
+  async createOrgCheckoutSession(
+    requesterId: string,
+    data: { orgId: string; plan: "PRO"|"BUSINESS"; seats: number; billingMode: "CREDITS"|"METERED"|"HYBRID" }
+  ) {
+    const m = await this.prisma.membership.findUnique({ where: { orgId_userId: { orgId: data.orgId, userId: requesterId } } });
+    if (!m || m.role !== "OWNER") throw new ForbiddenException();
+
+    const org = await this.prisma.organization.findUnique({ where: { id: data.orgId }, include: { subscription: true } });
+    if (!org) throw new NotFoundException();
+
+    const sub = await this.prisma.orgSubscription.upsert({
+      where: { orgId: data.orgId },
+      update: { billingMode: data.billingMode, priceId: SEAT_PRICE[data.plan], meteredPriceId: METERED_PRICE_1K },
+      create: { orgId: data.orgId, billingMode: data.billingMode, priceId: SEAT_PRICE[data.plan], meteredPriceId: METERED_PRICE_1K }
+    });
+
+    let customerId = sub.stripeCustomerId;
+    if (!customerId) {
+      const owner = await this.prisma.user.findUnique({ where: { id: org.ownerId } });
+      const customer = await stripe.customers.create({ email: owner?.email ?? undefined, metadata: { orgId: data.orgId } });
+      customerId = customer.id;
+      await this.prisma.orgSubscription.update({ where: { orgId: data.orgId }, data: { stripeCustomerId: customerId } });
+    }
+
+    const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = [
+      { price: SEAT_PRICE[data.plan], quantity: data.seats }
+    ];
+    if (data.billingMode === "METERED" || data.billingMode === "HYBRID") {
+      lineItems.push({ price: METERED_PRICE_1K, quantity: 1 });
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: "subscription",
+      customer: customerId,
+      line_items: lineItems,
+      allow_promotion_codes: true,
+      success_url: `${process.env.WEB_ORIGIN}/billing?success=1`,
+      cancel_url: `${process.env.WEB_ORIGIN}/billing?canceled=1`,
+      metadata: { orgId: data.orgId, plan: data.plan, seats: String(data.seats), billingMode: data.billingMode }
+    });
+
+    await this.prisma.organization.update({ where: { id: data.orgId }, data: { plan: data.plan, seats: data.seats, billingMode: data.billingMode } });
+
+    return { url: session.url };
+  }
+
+  async handleWebhook(signature: string, rawBody: Buffer) {
+    const secret = process.env.STRIPE_WEBHOOK_SECRET!;
+    let event: Stripe.Event;
+
+    try {
+      event = stripe.webhooks.constructEvent(rawBody, signature, secret);
+    } catch (err: any) {
+      throw new BadRequestException(`Webhook signature verification failed: ${err.message}`);
+    }
+
+    await this.prisma.webhookEvent.create({ data: { provider: "stripe", type: event.type, stripeId: event.id, payload: event as any } }).catch(() => {});
+
+    if (event.type === "invoice.paid") {
+      const invoice = event.data.object as Stripe.Invoice;
+      const customerId = invoice.customer as string;
+      const invoiceId = invoice.id;
+
+      const orgSub = await this.prisma.orgSubscription.findFirst({ where: { stripeCustomerId: customerId } });
+      if (!orgSub) return { ok: true };
+
+      const org = await this.prisma.organization.findUnique({ where: { id: orgSub.orgId } });
+      if (!org) return { ok: true };
+
+      if (org.billingMode === "CREDITS" || org.billingMode === "HYBRID") {
+        const ownerId = org.ownerId;
+        const already = await this.prisma.creditLedger.findFirst({ where: { userId: ownerId, reason: `stripe:invoice.paid:${invoiceId}` } });
+        if (!already) {
+          const credits = PLAN_CREDITS[org.plan === "BUSINESS" ? "BUSINESS" : "PRO"];
+          await this.prisma.user.update({ where: { id: ownerId }, data: { credits: { increment: credits } } });
+          await this.prisma.creditLedger.create({ data: { userId: ownerId, amount: credits, reason: `stripe:invoice.paid:${invoiceId}` } });
+        }
+      }
+
+      await this.prisma.orgSubscription.update({ where: { orgId: orgSub.orgId }, data: { status: "active" } });
+      return { ok: true };
+    }
+
+    if (event.type === "invoice.payment_failed") {
+      const invoice = event.data.object as Stripe.Invoice;
+      const customerId = invoice.customer as string;
+      const orgSub = await this.prisma.orgSubscription.findFirst({ where: { stripeCustomerId: customerId } });
+      if (!orgSub) return { ok: true };
+      await this.prisma.orgSubscription.update({ where: { orgId: orgSub.orgId }, data: { status: "past_due" } });
+      return { ok: true };
+    }
+
+    if (event.type === "customer.subscription.deleted") {
+      const s = event.data.object as Stripe.Subscription;
+      const customerId = s.customer as string;
+      const orgSub = await this.prisma.orgSubscription.findFirst({ where: { stripeCustomerId: customerId } });
+      if (!orgSub) return { ok: true };
+      await this.prisma.orgSubscription.update({ where: { orgId: orgSub.orgId }, data: { status: "canceled" } });
+      await this.prisma.organization.update({ where: { id: orgSub.orgId }, data: { plan: "FREE", billingMode: "CREDITS", seats: 1 } });
+      return { ok: true };
+    }
+
+    return { ok: true };
+  }
+
+  async reportMeteredUsage(orgId: string, tokens: number) {
+    const orgSub = await this.prisma.orgSubscription.findUnique({ where: { orgId } });
+    if (!orgSub?.stripeSubscriptionId || !orgSub.meteredPriceId) return;
+
+    const subscription = await stripe.subscriptions.retrieve(orgSub.stripeSubscriptionId);
+    const item = subscription.items.data.find((i) => i.price.id === orgSub.meteredPriceId);
+    if (!item) return;
+
+    const qty = Math.ceil(tokens / 1000);
+    if (qty <= 0) return;
+
+    await stripe.subscriptionItems.createUsageRecord(item.id, {
+      quantity: qty,
+      timestamp: Math.floor(Date.now() / 1000),
+      action: "increment"
+    });
+  }
+
+  async updateSeatQuantity(orgId: string, seats: number) {
+    const orgSub = await this.prisma.orgSubscription.findUnique({ where: { orgId } });
+    if (!orgSub?.stripeSubscriptionId || !orgSub.priceId) return;
+
+    const subscription = await stripe.subscriptions.retrieve(orgSub.stripeSubscriptionId);
+    const seatItem = subscription.items.data.find((i) => i.price.id === orgSub.priceId);
+    if (!seatItem) return;
+
+    await stripe.subscriptions.update(orgSub.stripeSubscriptionId, {
+      items: [{ id: seatItem.id, quantity: seats }]
+    });
+  }
+}
+TS
+
+# ---- Runs (hybrid enforcement)
+cat > apps/api/src/modules/runs/runs.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { RunsController } from "./runs.controller";
+import { RunsService } from "./runs.service";
+import { BillingModule } from "../billing/billing.module";
+@Module({ imports: [BillingModule], controllers: [RunsController], providers: [RunsService] })
+export class RunsModule {}
+TS
+
+cat > apps/api/src/modules/runs/runs.controller.ts <<'"'"'TS'"'"'
+import { Body, Controller, Get, Param, Post, Req, UseGuards } from "@nestjs/common";
+import { RunsService } from "./runs.service";
+import { JwtAuthGuard } from "../auth/auth.guard";
+import { z } from "zod";
+
+const CreateRunSchema = z.object({ appSlug: z.string(), input: z.record(z.any()) });
+
+@Controller("runs")
+@UseGuards(JwtAuthGuard)
+export class RunsController {
+  constructor(private runs: RunsService) {}
+
+  @Post()
+  create(@Req() req: any, @Body() body: any) {
+    const { appSlug, input } = CreateRunSchema.parse(body);
+    return this.runs.createRun(req.user.id, appSlug, input, req.tenantOrgId ?? null);
+  }
+
+  @Get("history")
+  history(@Req() req: any) { return this.runs.history(req.user.id); }
+
+  @Get(":id")
+  get(@Req() req: any, @Param("id") id: string) { return this.runs.getRun(req.user.id, id); }
+}
+TS
+
+cat > apps/api/src/modules/runs/runs.service.ts <<'"'"'TS'"'"'
+import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+import { AiService } from "../ai/ai.service";
+import { BillingService } from "../billing/billing.service";
+import { RunStatus } from "@prisma/client";
+
+@Injectable()
+export class RunsService {
+  constructor(private prisma: PrismaService, private ai: AiService, private billing: BillingService) {}
+
+  async createRun(userId: string, appSlug: string, input: Record<string, any>, tenantOrgId: string | null) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user) throw new NotFoundException();
+
+    const orgId = tenantOrgId ?? user.defaultOrgId ?? null;
+    const org = orgId ? await this.prisma.organization.findUnique({ where: { id: orgId }, include: { subscription: true } }) : null;
+    const billingMode = org?.billingMode ?? "CREDITS";
+    const orgSubStatus = org?.subscription?.status ?? "inactive";
+
+    if ((billingMode === "METERED" || billingMode === "HYBRID") && orgId) {
+      if (orgSubStatus !== "active") {
+        if (!(billingMode === "HYBRID" && user.credits > 0)) throw new ForbiddenException("Subscription inactive");
+      }
+    }
+
+    if (billingMode === "CREDITS" && user.credits <= 0) throw new ForbiddenException("No credits remaining");
+    if (billingMode === "HYBRID" && user.credits <= 0 && (!orgId || orgSubStatus !== "active"))
+      throw new ForbiddenException("No credits and no active subscription");
+
+    const app = await this.prisma.app.findUnique({ where: { slug: appSlug }, include: { versions: true } });
+    if (!app || !app.isActive) throw new NotFoundException();
+
+    const ver = [...app.versions].sort((a,b)=>b.versionNumber-a.versionNumber)[0];
+    if (!ver) throw new NotFoundException();
+
+    const run = await this.prisma.run.create({
+      data: { userId, appId: app.id, appVersionId: ver.id, status: RunStatus.RUNNING, inputData: input, costEstimate: 1 }
+    });
+
+    let totalTokens = 0;
+
+    try {
+      const workflow: any = ver.workflow;
+      const defaults: any = ver.providerDefaults;
+      const outputSchema: any = ver.outputSchema;
+
+      let ctx: Record<string, any> = { ...input };
+
+      for (const step of workflow.steps ?? []) {
+        if (step.type !== "llm_generate") throw new Error(`Step not implemented: ${step.type}`);
+
+        const model = step.model ?? defaults.model ?? process.env.OPENAI_MODEL_DEFAULT ?? "gpt-4o-mini";
+        const prompt = this.ai.interpolate(step.promptTemplate, ctx);
+
+        const t0 = Date.now();
+        const { text, tokens } = await this.ai.llmGenerate(prompt, model);
+        const duration = Date.now() - t0;
+
+        totalTokens += tokens;
+        ctx[step.outputKey] = text;
+
+        await this.prisma.runStep.create({
+          data: { runId: run.id, stepType: "llm_generate", provider: "openai", model, tokensUsed: tokens, cost: 1, durationMs: duration }
+        });
+
+        await this.prisma.usageEvent.create({
+          data: { orgId, userId, runId: run.id, appSlug, provider: "openai", model, tokens, credits: 0 }
+        });
+      }
+
+      const primaryKey = outputSchema?.primaryKey ?? "result";
+      const outputText = String(ctx[primaryKey] ?? "");
+
+      await this.prisma.artifact.create({ data: { runId: run.id, type: "TEXT", content: outputText } });
+      await this.prisma.run.update({ where: { id: run.id }, data: { status: RunStatus.COMPLETED, completedAt: new Date(), costActual: 1 } });
+
+      if (billingMode === "CREDITS") {
+        await this.prisma.user.update({ where: { id: userId }, data: { credits: { decrement: 1 } } });
+        await this.prisma.creditLedger.create({ data: { userId, amount: -1, reason: `run:${appSlug}:${run.id}` } });
+        await this.prisma.usageEvent.create({ data: { orgId, userId, runId: run.id, appSlug, provider: "internal", credits: 1 } });
+      } else if (billingMode === "METERED") {
+        if (orgId) await this.billing.reportMeteredUsage(orgId, totalTokens);
+      } else {
+        if (user.credits > 0) {
+          await this.prisma.user.update({ where: { id: userId }, data: { credits: { decrement: 1 } } });
+          await this.prisma.creditLedger.create({ data: { userId, amount: -1, reason: `run:${appSlug}:${run.id}` } });
+          await this.prisma.usageEvent.create({ data: { orgId, userId, runId: run.id, appSlug, provider: "internal", credits: 1 } });
+        } else {
+          if (orgId) await this.billing.reportMeteredUsage(orgId, totalTokens);
+        }
+      }
+
+      return { runId: run.id };
+    } catch (e: any) {
+      await this.prisma.run.update({ where: { id: run.id }, data: { status: RunStatus.FAILED, completedAt: new Date(), error: e?.message ?? "failed" } });
+      return { runId: run.id };
+    }
+  }
+
+  async getRun(userId: string, runId: string) {
+    const run = await this.prisma.run.findUnique({ where: { id: runId }, include: { artifacts: true, app: true } });
+    if (!run) throw new NotFoundException();
+    if (run.userId !== userId) throw new ForbiddenException();
+    return run;
+  }
+
+  history(userId: string) {
+    return this.prisma.run.findMany({
+      where: { userId },
+      orderBy: { createdAt: "desc" },
+      take: 50,
+      include: { app: true, artifacts: { take: 1 } }
+    });
+  }
+}
+TS
+
+# ---- Projects (simple)
+cat > apps/api/src/modules/projects/projects.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { ProjectsController } from "./projects.controller";
+import { ProjectsService } from "./projects.service";
+@Module({ controllers: [ProjectsController], providers: [ProjectsService] })
+export class ProjectsModule {}
+TS
+
+cat > apps/api/src/modules/projects/projects.controller.ts <<'"'"'TS'"'"'
+import { Body, Controller, Get, Param, Post, Req, UseGuards } from "@nestjs/common";
+import { JwtAuthGuard } from "../auth/auth.guard";
+import { ProjectsService } from "./projects.service";
+import { z } from "zod";
+const CreateProject = z.object({ name: z.string().min(1) });
+const AddRun = z.object({ runId: z.string().uuid() });
+
+@Controller("projects")
+@UseGuards(JwtAuthGuard)
+export class ProjectsController {
+  constructor(private projects: ProjectsService) {}
+  @Get() list(@Req() req:any) { return this.projects.list(req.user.id); }
+  @Post() create(@Req() req:any, @Body() body:any) { const {name}=CreateProject.parse(body); return this.projects.create(req.user.id, name); }
+  @Post(":id/add-run") add(@Req() req:any, @Param("id") id:string, @Body() body:any) { const {runId}=AddRun.parse(body); return this.projects.addRun(req.user.id, id, runId); }
+}
+TS
+
+cat > apps/api/src/modules/projects/projects.service.ts <<'"'"'TS'"'"'
+import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+
+@Injectable()
+export class ProjectsService {
+  constructor(private prisma: PrismaService) {}
+  list(userId: string) { return this.prisma.project.findMany({ where: { userId }, include: { items: true } }); }
+  create(userId: string, name: string) { return this.prisma.project.create({ data: { userId, name } }); }
+  async addRun(userId: string, projectId: string, runId: string) {
+    const project = await this.prisma.project.findUnique({ where: { id: projectId } });
+    if (!project) throw new NotFoundException();
+    if (project.userId !== userId) throw new ForbiddenException();
+    const run = await this.prisma.run.findUnique({ where: { id: runId } });
+    if (!run || run.userId !== userId) throw new ForbiddenException();
+    return this.prisma.projectItem.upsert({
+      where: { projectId_runId: { projectId, runId } },
+      update: {},
+      create: { projectId, runId }
+    });
+  }
+}
+TS
+
+# ---- Analytics (overview/apps/users/timeseries)
+cat > apps/api/src/modules/analytics/analytics.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { AnalyticsController } from "./analytics.controller";
+import { AnalyticsService } from "./analytics.service";
+@Module({ controllers: [AnalyticsController], providers: [AnalyticsService] })
+export class AnalyticsModule {}
+TS
+
+cat > apps/api/src/modules/analytics/analytics.controller.ts <<'"'"'TS'"'"'
+import { Controller, Get, Query, Req, UseGuards } from "@nestjs/common";
+import { JwtAuthGuard } from "../auth/auth.guard";
+import { AnalyticsService } from "./analytics.service";
+import { z } from "zod";
+
+const Range = z.enum(["7d","30d","90d"]).default("30d");
+
+@Controller("analytics")
+@UseGuards(JwtAuthGuard)
+export class AnalyticsController {
+  constructor(private analytics: AnalyticsService) {}
+  @Get("overview") overview(@Req() req:any, @Query("range") range:any) { return this.analytics.overview(req.user.id, Range.parse(range ?? "30d"), req.tenantOrgId ?? null); }
+  @Get("apps") apps(@Req() req:any, @Query("range") range:any) { return this.analytics.byApp(req.user.id, Range.parse(range ?? "30d"), req.tenantOrgId ?? null); }
+  @Get("users") users(@Req() req:any, @Query("range") range:any) { return this.analytics.byUser(req.user.id, Range.parse(range ?? "30d"), req.tenantOrgId ?? null); }
+  @Get("timeseries") timeseries(@Req() req:any, @Query("range") range:any, @Query("metric") metric:any) {
+    const m = z.enum(["runs","tokens","credits"]).parse(metric ?? "tokens");
+    return this.analytics.timeseries(req.user.id, Range.parse(range ?? "30d"), m, req.tenantOrgId ?? null);
+  }
+}
+TS
+
+cat > apps/api/src/modules/analytics/analytics.service.ts <<'"'"'TS'"'"'
+import { ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+
+function sinceFromRange(range: "7d"|"30d"|"90d") {
+  const days = range === "7d" ? 7 : range === "30d" ? 30 : 90;
+  return new Date(Date.now() - days * 24 * 3600 * 1000);
+}
+
+@Injectable()
+export class AnalyticsService {
+  constructor(private prisma: PrismaService) {}
+
+  private async resolveOrg(userId: string, tenantOrgId: string | null) {
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user) throw new NotFoundException();
+    const orgId = tenantOrgId ?? user.defaultOrgId ?? null;
+    if (!orgId) throw new ForbiddenException("No org context");
+    const m = await this.prisma.membership.findUnique({ where: { orgId_userId: { orgId, userId } } });
+    if (!m) throw new ForbiddenException();
+    return orgId;
+  }
+
+  async overview(userId: string, range: "7d"|"30d"|"90d", tenantOrgId: string|null) {
+    const orgId = await this.resolveOrg(userId, tenantOrgId);
+    const since = sinceFromRange(range);
+
+    const agg = await this.prisma.usageEvent.aggregate({
+      where: { orgId, createdAt: { gte: since } },
+      _sum: { tokens: true, credits: true, costUsdMicros: true },
+      _count: { _all: true }
+    });
+
+    return { range, events: agg._count._all, tokens: agg._sum.tokens ?? 0, credits: agg._sum.credits ?? 0, costUsdMicros: agg._sum.costUsdMicros ?? 0 };
+  }
+
+  async byApp(userId: string, range: "7d"|"30d"|"90d", tenantOrgId: string|null) {
+    const orgId = await this.resolveOrg(userId, tenantOrgId);
+    const since = sinceFromRange(range);
+
+    const rows = await this.prisma.usageEvent.groupBy({
+      by: ["appSlug"],
+      where: { orgId, createdAt: { gte: since } },
+      _sum: { tokens: true, credits: true },
+      _count: { _all: true },
+      orderBy: { _sum: { tokens: "desc" } }
+    });
+
+    return rows.map(r => ({ appSlug: r.appSlug, events: r._count._all, tokens: r._sum.tokens ?? 0, credits: r._sum.credits ?? 0 }));
+  }
+
+  async byUser(userId: string, range: "7d"|"30d"|"90d", tenantOrgId: string|null) {
+    const orgId = await this.resolveOrg(userId, tenantOrgId);
+    const since = sinceFromRange(range);
+
+    const rows = await this.prisma.usageEvent.groupBy({
+      by: ["userId"],
+      where: { orgId, createdAt: { gte: since } },
+      _sum: { tokens: true, credits: true },
+      _count: { _all: true },
+      orderBy: { _sum: { tokens: "desc" } }
+    });
+
+    const users = await this.prisma.user.findMany({ where: { id: { in: rows.map(r => r.userId) } }, select: { id: true, email: true } });
+    const emailById = new Map(users.map(u => [u.id, u.email]));
+
+    return rows.map(r => ({ userId: r.userId, email: emailById.get(r.userId) ?? null, events: r._count._all, tokens: r._sum.tokens ?? 0, credits: r._sum.credits ?? 0 }));
+  }
+
+  async timeseries(userId: string, range: "7d"|"30d"|"90d", metric: "runs"|"tokens"|"credits", tenantOrgId: string|null) {
+    const orgId = await this.resolveOrg(userId, tenantOrgId);
+    const since = sinceFromRange(range);
+    const col = metric === "runs" ? "COUNT(*)" : metric === "tokens" ? "COALESCE(SUM(tokens),0)" : "COALESCE(SUM(credits),0)";
+
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ day: string; value: number }>>(
+      `
+      SELECT to_char(date_trunc('day', "createdAt"), 'YYYY-MM-DD') as day,
+             ${col}::bigint as value
+      FROM "UsageEvent"
+      WHERE "orgId" = $1 AND "createdAt" >= $2
+      GROUP BY 1
+      ORDER BY 1 ASC
+      `,
+      orgId,
+      since
+    );
+
+    return { range, metric, points: rows };
+  }
+}
+TS
+
+# ---- Admin (minimal)
+cat > apps/api/src/modules/admin/admin.module.ts <<'"'"'TS'"'"'
+import { Module } from "@nestjs/common";
+import { AdminController } from "./admin.controller";
+import { AdminService } from "./admin.service";
+@Module({ controllers: [AdminController], providers: [AdminService] })
+export class AdminModule {}
+TS
+
+cat > apps/api/src/modules/admin/admin.controller.ts <<'"'"'TS'"'"'
+import { Controller, Get, UseGuards } from "@nestjs/common";
+import { JwtAuthGuard } from "../auth/auth.guard";
+import { requireRole } from "../auth/role.guard";
+import { AdminService } from "./admin.service";
+
+@Controller("admin")
+@UseGuards(JwtAuthGuard, requireRole("ADMIN"))
+export class AdminController {
+  constructor(private admin: AdminService) {}
+  @Get("billing/events") events() { return this.admin.listWebhookEvents(); }
+  @Get("billing/subscriptions") subs() { return this.admin.listOrgSubscriptions(); }
+}
+TS
+
+cat > apps/api/src/modules/admin/admin.service.ts <<'"'"'TS'"'"'
+import { Injectable } from "@nestjs/common";
+import { PrismaService } from "../prisma/prisma.service";
+
+@Injectable()
+export class AdminService {
+  constructor(private prisma: PrismaService) {}
+  listWebhookEvents() { return this.prisma.webhookEvent.findMany({ orderBy: { createdAt: "desc" }, take: 100 }); }
+  listOrgSubscriptions() {
+    return this.prisma.orgSubscription.findMany({
+      include: { org: { select: { name: true, slug: true }, }, },
+      orderBy: { updatedAt: "desc" }
+    });
+  }
+}
+TS
+
+# ---------- WEB ----------
+mkdir -p apps/web/src/{app/{apps/[slug],runs/[id]},components,lib}
+
+cat > apps/web/package.json <<'"'"'JSON'"'"'
+{
+  "name": "@aihub/web",
+  "private": true,
+  "scripts": {
+    "dev": "next dev -p 3000",
+    "build": "next build",
+    "start": "next start -p 3000"
+  },
+  "dependencies": {
+    "@aihub/shared": "workspace:*",
+    "next": "14.2.5",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  }
+}
+JSON
+
+cat > apps/web/next.config.mjs <<'"'"'JS'"'"'
+/** @type {import('next').NextConfig} */
+const nextConfig = {};
+export default nextConfig;
+JS
+
+cat > apps/web/tsconfig.json <<'"'"'JSON'"'"'
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["dom", "dom.iterable", "es2022"],
+    "jsx": "preserve",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/*"] }
+  },
+  "include": ["next-env.d.ts", "src/**/*"]
+}
+JSON
+
+cat > apps/web/.env.local.example <<'"'"'EOF'"'"'
+NEXT_PUBLIC_API_ORIGIN="http://localhost:4000"
+EOF
+
+cat > apps/web/src/lib/auth.ts <<'"'"'TS'"'"'
+export function getToken() { if (typeof window === "undefined") return null; return localStorage.getItem("token"); }
+export function setToken(token: string) { localStorage.setItem("token", token); }
+export function clearToken() { localStorage.removeItem("token"); }
+TS
+
+cat > apps/web/src/lib/api.ts <<'"'"'TS'"'"'
+import { getToken } from "./auth";
+const API = process.env.NEXT_PUBLIC_API_ORIGIN!;
+async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getToken();
+  const headers: Record<string, string> = { "Content-Type": "application/json", ...(init.headers as any) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${API}${path}`, { ...init, headers });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!res.ok) throw new Error(data?.message || data?.error || `HTTP ${res.status}`);
+  return data as T;
+}
+export const api = {
+  register: (email: string, password: string) => req<{token:string}>("/auth/register", { method:"POST", body: JSON.stringify({email,password}) }),
+  login: (email: string, password: string) => req<{token:string}>("/auth/login", { method:"POST", body: JSON.stringify({email,password}) }),
+  listApps: () => req<any[]>("/apps"),
+  latest: (slug: string) => req<any>(`/apps/${slug}/latest`),
+  createRun: (appSlug: string, input: any) => req<{runId:string}>("/runs", { method:"POST", body: JSON.stringify({appSlug,input}) }),
+  getRun: (id: string) => req<any>(`/runs/${id}`),
+  history: () => req<any[]>("/runs/history"),
+  listOrgs: () => req<any[]>("/orgs"),
+  checkoutOrg: (payload: any) => req<{url:string}>("/billing/checkout-org", { method:"POST", body: JSON.stringify(payload) }),
+  billingMe: () => req<any>("/billing/me")
+};
+TS
+
+cat > apps/web/src/components/Nav.tsx <<'"'"'TSX'"'"'
+"use client";
+import Link from "next/link";
+import { clearToken, getToken } from "@/lib/auth";
+import { useRouter } from "next/navigation";
+
+export function Nav() {
+  const router = useRouter();
+  const token = getToken();
+  return (
+    <div style={{ display:"flex", gap:12, padding:12, borderBottom:"1px solid #ddd" }}>
+      <Link href="/">Home</Link>
+      <Link href="/apps">Apps</Link>
+      <Link href="/history">History</Link>
+      <Link href="/billing">Billing</Link>
+      <div style={{ flex:1 }} />
+      {!token ? (
+        <>
+          <Link href="/login">Login</Link>
+          <Link href="/register">Register</Link>
+        </>
+      ) : (
+        <button onClick={() => { clearToken(); router.push("/login"); }}>Logout</button>
+      )}
+    </div>
+  );
+}
+TSX
+
+cat > apps/web/src/components/AppRunner.tsx <<'"'"'TSX'"'"'
+"use client";
+import { useEffect, useMemo, useState } from "react";
+import { api } from "@/lib/api";
+import type { AppInputSchema } from "@aihub/shared";
+
+export function AppRunner({ appSlug, schema }: { appSlug: string; schema: AppInputSchema }) {
+  const [input, setInput] = useState<Record<string, any>>({});
+  const [runId, setRunId] = useState<string | null>(null);
+  const [status, setStatus] = useState<string>("");
+  const [output, setOutput] = useState<string>("");
+  const [error, setError] = useState<string>("");
+
+  const canRun = useMemo(() => schema.fields.every(f => !f.required || input[f.name]), [schema.fields, input]);
+
+  async function run() {
+    setError(""); setOutput(""); setStatus("Creating run...");
+    const { runId } = await api.createRun(appSlug, input);
+    setRunId(runId); setStatus("Running...");
+  }
+
+  useEffect(() => {
+    if (!runId) return;
+    let alive = true;
+    const poll = async () => {
+      try {
+        const r = await api.getRun(runId);
+        if (!alive) return;
+        setStatus(r.status);
+        if (r.status === "COMPLETED") { setOutput(r.artifacts?.[0]?.content ?? ""); return; }
+        if (r.status === "FAILED") { setError(r.error ?? "Failed"); return; }
+        setTimeout(poll, 800);
+      } catch (e:any) { setError(e.message ?? "Error"); }
+    };
+    poll();
+    return () => { alive = false; };
+  }, [runId]);
+
+  return (
+    <div style={{ display:"grid", gap:12, padding:12, border:"1px solid #eee", borderRadius:8 }}>
+      {schema.fields.map((f) => (
+        <div key={f.name} style={{ display:"grid", gap:6 }}>
+          <label style={{ fontWeight:600 }}>{f.label} {f.required ? "*" : ""}</label>
+          {f.type === "select" ? (
+            <select value={input[f.name] ?? ""} onChange={(e)=>setInput({ ...input, [f.name]: e.target.value })}>
+              <option value="">Select</option>
+              {f.options?.map((o:string)=> <option key={o} value={o}>{o}</option>)}
+            </select>
+          ) : f.type === "textarea" ? (
+            <textarea rows={5} value={input[f.name] ?? ""} onChange={(e)=>setInput({ ...input, [f.name]: e.target.value })} />
+          ) : (
+            <input value={input[f.name] ?? ""} onChange={(e)=>setInput({ ...input, [f.name]: e.target.value })} />
+          )}
+        </div>
+      ))}
+      <div style={{ display:"flex", gap:10, alignItems:"center" }}>
+        <button onClick={run} disabled={!canRun}>Run</button>
+        <span style={{ color:"#555" }}>{status}</span>
+      </div>
+      {error ? <div style={{ color:"crimson" }}>{error}</div> : null}
+      {output ? <pre style={{ whiteSpace:"pre-wrap" }}>{output}</pre> : null}
+    </div>
+  );
+}
+TSX
+
+# Pages
+mkdir -p apps/web/src/app/{login,register,apps,history,billing,runs/[id],apps/[slug]}
+cat > apps/web/src/app/layout.tsx <<'"'"'TSX'"'"'
+import { Nav } from "@/components/Nav";
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body style={{ fontFamily:"system-ui, sans-serif", margin:0 }}>
+        <Nav />
+        <div style={{ maxWidth: 980, margin:"0 auto", padding:16 }}>{children}</div>
+      </body>
+    </html>
+  );
+}
+TSX
+
+cat > apps/web/src/app/page.tsx <<'"'"'TSX'"'"'
+import Link from "next/link";
+export default function Home() {
+  return (
+    <div style={{ display:"grid", gap:10 }}>
+      <h1>OmniAI Hub</h1>
+      <p>AI tools hub (web + mobile) with org billing & metered tokens.</p>
+      <div style={{ display:"flex", gap:12 }}>
+        <Link href="/apps">Browse Apps</Link>
+        <Link href="/login">Login</Link>
+        <Link href="/register">Register</Link>
+      </div>
+    </div>
+  );
+}
+TSX
+
+cat > apps/web/src/app/login/page.tsx <<'"'"'TSX'"'"'
+"use client";
+import { useState } from "react";
+import { api } from "@/lib/api";
+import { setToken } from "@/lib/auth";
+import { useRouter } from "next/navigation";
+export default function Login() {
+  const r = useRouter();
+  const [email,setEmail]=useState(""); const [password,setPassword]=useState(""); const [err,setErr]=useState("");
+  return (
+    <div style={{ display:"grid", gap:10, maxWidth:420 }}>
+      <h2>Login</h2>
+      <input placeholder="email" value={email} onChange={(e)=>setEmail(e.target.value)} />
+      <input placeholder="password" type="password" value={password} onChange={(e)=>setPassword(e.target.value)} />
+      {err ? <div style={{ color:"crimson" }}>{err}</div> : null}
+      <button onClick={async()=>{ setErr(""); try{ const {token}=await api.login(email,password); setToken(token); r.push("/apps"); }catch(e:any){ setErr(e.message ?? "Failed"); } }}>Login</button>
+    </div>
+  );
+}
+TSX
+
+cat > apps/web/src/app/register/page.tsx <<'"'"'TSX'"'"'
+"use client";
+import { useState } from "react";
+import { api } from "@/lib/api";
+import { setToken } from "@/lib/auth";
+import { useRouter } from "next/navigation";
+export default function Register() {
+  const r = useRouter();
+  const [email,setEmail]=useState(""); const [password,setPassword]=useState(""); const [err,setErr]=useState("");
+  return (
+    <div style={{ display:"grid", gap:10, maxWidth:420 }}>
+      <h2>Register</h2>
+      <input placeholder="email" value={email} onChange={(e)=>setEmail(e.target.value)} />
+      <input placeholder="password (min 8)" type="password" value={password} onChange={(e)=>setPassword(e.target.value)} />
+      {err ? <div style={{ color:"crimson" }}>{err}</div> : null}
+      <button onClick={async()=>{ setErr(""); try{ const {token}=await api.register(email,password); setToken(token); r.push("/apps"); }catch(e:any){ setErr(e.message ?? "Failed"); } }}>Create account</button>
+    </div>
+  );
+}
+TSX
+
+cat > apps/web/src/app/apps/page.tsx <<'"'"'TSX'"'"'
+"use client";
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { api } from "@/lib/api";
+export default function AppsPage() {
+  const [apps,setApps]=useState<any[]>([]);
+  const [q,setQ]=useState("");
+  useEffect(()=>{ api.listApps().then(setApps).catch(()=>setApps([])); },[]);
+  const filtered = useMemo(()=>{ const s=q.trim().toLowerCase(); if(!s) return apps; return apps.filter(a => `${a.name} ${a.category} ${a.description}`.toLowerCase().includes(s)); },[apps,q]);
+  return (
+    <div style={{ display:"grid", gap:12 }}>
+      <h2>Apps</h2>
+      <input placeholder="Search..." value={q} onChange={(e)=>setQ(e.target.value)} />
+      <div style={{ display:"grid", gap:10 }}>
+        {filtered.map(a => (
+          <div key={a.slug} style={{ border:"1px solid #eee", borderRadius:8, padding:12 }}>
+            <div style={{ display:"flex", justifyContent:"space-between", gap:10 }}>
+              <div>
+                <div style={{ fontWeight:700 }}>{a.name}</div>
+                <div style={{ fontSize:12, color:"#555" }}>{a.category}</div>
+                <div style={{ marginTop:6 }}>{a.description}</div>
+              </div>
+              <Link href={`/apps/${a.slug}`}>Open</Link>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+TSX
+
+cat > apps/web/src/app/apps/[slug]/page.tsx <<'"'"'TSX'"'"'
+"use client";
+import { useEffect, useState } from "react";
+import { api } from "@/lib/api";
+import { AppRunner } from "@/components/AppRunner";
+export default function AppDetail({ params }: { params: { slug: string } }) {
+  const slug = params.slug;
+  const [data,setData]=useState<any>(null);
+  const [err,setErr]=useState("");
+  useEffect(()=>{ api.latest(slug).then(setData).catch((e:any)=>setErr(e.message ?? "Failed")); },[slug]);
+  if (err) return <div style={{ color:"crimson" }}>{err}</div>;
+  if (!data) return <div>Loading...</div>;
+  return (
+    <div style={{ display:"grid", gap:12 }}>
+      <h2>{data.app.name}</h2>
+      <div style={{ color:"#555" }}>{data.app.category}</div>
+      <div>{data.app.description}</div>
+      <AppRunner appSlug={slug} schema={data.version.inputSchema} />
+    </div>
+  );
+}
+TSX
+
+cat > apps/web/src/app/history/page.tsx <<'"'"'TSX'"'"'
+"use client";
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import { api } from "@/lib/api";
+export default function HistoryPage() {
+  const [items,setItems]=useState<any[]>([]);
+  const [err,setErr]=useState("");
+  useEffect(()=>{ api.history().then(setItems).catch((e:any)=>setErr(e.message ?? "Failed")); },[]);
+  if (err) return <div style={{ color:"crimson" }}>{err}</div>;
+  return (
+    <div style={{ display:"grid", gap:12 }}>
+      <h2>History</h2>
+      {items.map(r => (
+        <div key={r.id} style={{ border:"1px solid #eee", borderRadius:8, padding:12 }}>
+          <div style={{ display:"flex", justifyContent:"space-between" }}>
+            <div>
+              <div style={{ fontWeight:700 }}>{r.app?.name}</div>
+              <div style={{ fontSize:12, color:"#555" }}>{r.status}</div>
+            </div>
+            <Link href={`/runs/${r.id}`}>Open</Link>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+TSX
+
+cat > apps/web/src/app/runs/[id]/page.tsx <<'"'"'TSX'"'"'
+"use client";
+import { useEffect, useState } from "react";
+import { api } from "@/lib/api";
+export default function RunPage({ params }: { params: { id: string } }) {
+  const [run,setRun]=useState<any>(null);
+  const [err,setErr]=useState("");
+  useEffect(()=>{ api.getRun(params.id).then(setRun).catch((e:any)=>setErr(e.message ?? "Failed")); },[params.id]);
+  if (err) return <div style={{ color:"crimson" }}>{err}</div>;
+  if (!run) return <div>Loading...</div>;
+  return (
+    <div style={{ display:"grid", gap:10 }}>
+      <h2>Run</h2>
+      <div><b>Status:</b> {run.status}</div>
+      <div><b>App:</b> {run.app?.name}</div>
+      {run.error ? <div style={{ color:"crimson" }}>{run.error}</div> : null}
+      <pre style={{ whiteSpace:"pre-wrap" }}>{run.artifacts?.[0]?.content ?? ""}</pre>
+    </div>
+  );
+}
+TSX
+
+cat > apps/web/src/app/billing/page.tsx <<'"'"'TSX'"'"'
+"use client";
+import { useEffect, useState } from "react";
+import { api } from "@/lib/api";
+
+export default function BillingPage() {
+  const [orgs,setOrgs]=useState<any[]>([]);
+  const [orgId,setOrgId]=useState<string>("");
+  const [plan,setPlan]=useState<"PRO"|"BUSINESS">("PRO");
+  const [billingMode,setBillingMode]=useState<"CREDITS"|"METERED"|"HYBRID">("HYBRID");
+  const [seats,setSeats]=useState<number>(1);
+  const [me,setMe]=useState<any>(null);
+  const [err,setErr]=useState("");
+
+  useEffect(()=>{ api.listOrgs().then((m)=>{ setOrgs(m); const first=m?.[0]?.org?.id; if(first) setOrgId(first); }).catch(()=>{}); api.billingMe().then(setMe).catch(()=>{}); },[]);
+
+  return (
+    <div style={{ display:"grid", gap:12 }}>
+      <h2>Billing</h2>
+      {me ? <div style={{ color:"#555" }}>Credits: {me.credits} · Org sub: {me.orgSubscriptionStatus} · Mode: {me.orgBillingMode}</div> : null}
+      {err ? <div style={{ color:"crimson" }}>{err}</div> : null}
+
+      <label>Organization</label>
+      <select value={orgId} onChange={(e)=>setOrgId(e.target.value)}>
+        {orgs.map((m:any)=> <option key={m.org.id} value={m.org.id}>{m.org.name} ({m.role})</option>)}
+      </select>
+
+      <label>Plan</label>
+      <select value={plan} onChange={(e)=>setPlan(e.target.value as any)}>
+        <option value="PRO">PRO</option>
+        <option value="BUSINESS">BUSINESS</option>
+      </select>
+
+      <label>Billing Mode</label>
+      <select value={billingMode} onChange={(e)=>setBillingMode(e.target.value as any)}>
+        <option value="CREDITS">Credits</option>
+        <option value="METERED">Metered (1k tokens)</option>
+        <option value="HYBRID">Hybrid</option>
+      </select>
+
+      <label>Seats</label>
+      <input type="number" min={1} max={500} value={seats} onChange={(e)=>setSeats(parseInt(e.target.value || "1",10))} />
+
+      <button onClick={async()=>{
+        setErr("");
+        try{
+          const { url } = await api.checkoutOrg({ orgId, plan, seats, billingMode });
+          window.location.href = url;
+        }catch(e:any){ setErr(e.message ?? "Failed"); }
+      }}>Checkout in Stripe</button>
+
+      <div style={{ fontSize:12, color:"#555" }}>
+        Coupons/promo codes are entered inside Stripe Checkout (allow_promotion_codes enabled).
+      </div>
+    </div>
+  );
+}
+TSX
+
+# ---------- MOBILE ----------
+mkdir -p apps/mobile/src/{screens}
+cat > apps/mobile/package.json <<'"'"'JSON'"'"'
+{
+  "name": "@aihub/mobile",
+  "private": true,
+  "main": "node_modules/expo/AppEntry.js",
+  "scripts": { "start": "expo start", "android": "expo start --android", "ios": "expo start --ios" },
+  "dependencies": {
+    "@aihub/shared": "workspace:*",
+    "@react-native-async-storage/async-storage": "1.23.1",
+    "@react-navigation/native": "^6.1.18",
+    "@react-navigation/native-stack": "^6.10.4",
+    "expo": "~51.0.28",
+    "expo-status-bar": "~1.12.1",
+    "react": "18.2.0",
+    "react-native": "0.74.5",
+    "react-native-safe-area-context": "4.10.5",
+    "react-native-screens": "3.31.1"
+  }
+}
+JSON
+
+cat > apps/mobile/app.json <<'"'"'JSON'"'"'
+{
+  "expo": {
+    "name": "OmniAI Hub",
+    "slug": "omni-ai-hub",
+    "scheme": "omniaihub",
+    "version": "1.0.0",
+    "platforms": ["ios", "android"],
+    "ios": { "supportsTablet": true },
+    "android": {}
+  }
+}
+JSON
+
+cat > apps/mobile/tsconfig.json <<'"'"'JSON'"'"'
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "jsx": "react-jsx",
+    "strict": true,
+    "moduleResolution": "bundler",
+    "types": ["react", "react-native"]
+  }
+}
+JSON
+
+cat > apps/mobile/.env.example <<'"'"'EOF'"'"'
+EXPO_PUBLIC_API_ORIGIN="http://localhost:4000"
+EOF
+
+cat > apps/mobile/src/auth.ts <<'"'"'TS'"'"'
+import AsyncStorage from "@react-native-async-storage/async-storage";
+export async function getToken() { return AsyncStorage.getItem("token"); }
+export async function setToken(token: string) { await AsyncStorage.setItem("token", token); }
+export async function clearToken() { await AsyncStorage.removeItem("token"); }
+TS
+
+cat > apps/mobile/src/api.ts <<'"'"'TS'"'"'
+import { getToken } from "./auth";
+const API = process.env.EXPO_PUBLIC_API_ORIGIN!;
+async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = await getToken();
+  const headers: Record<string,string> = { "Content-Type":"application/json", ...(init.headers as any) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${API}${path}`, { ...init, headers });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!res.ok) throw new Error(data?.message || data?.error || `HTTP ${res.status}`);
+  return data as T;
+}
+export const api = {
+  register: (email:string,password:string)=>req<{token:string}>("/auth/register",{method:"POST",body:JSON.stringify({email,password})}),
+  login: (email:string,password:string)=>req<{token:string}>("/auth/login",{method:"POST",body:JSON.stringify({email,password})}),
+  listApps: ()=>req<any[]>("/apps"),
+  latest: (slug:string)=>req<any>(`/apps/${slug}/latest`),
+  createRun: (appSlug:string,input:any)=>req<{runId:string}>("/runs",{method:"POST",body:JSON.stringify({appSlug,input})}),
+  getRun: (id:string)=>req<any>(`/runs/${id}`),
+  history: ()=>req<any[]>("/runs/history"),
+  listOrgs: ()=>req<any[]>("/orgs"),
+  billingMe: ()=>req<any>("/billing/me"),
+  checkoutOrg: (payload:any)=>req<{url:string}>("/billing/checkout-org",{method:"POST",body:JSON.stringify(payload)})
+};
+TS
+
+cat > apps/mobile/App.tsx <<'"'"'TSX'"'"'
+import "react-native-gesture-handler";
+import React, { useEffect, useState } from "react";
+import { NavigationContainer } from "@react-navigation/native";
+import { createNativeStackNavigator } from "@react-navigation/native-stack";
+import { getToken } from "./src/auth";
+import LoginScreen from "./src/screens/LoginScreen";
+import RegisterScreen from "./src/screens/RegisterScreen";
+import AppsScreen from "./src/screens/AppsScreen";
+import AppDetailScreen from "./src/screens/AppDetailScreen";
+import RunScreen from "./src/screens/RunScreen";
+import HistoryScreen from "./src/screens/HistoryScreen";
+import BillingScreen from "./src/screens/BillingScreen";
+
+export type RootStackParamList = {
+  Login: undefined;
+  Register: undefined;
+  Apps: undefined;
+  AppDetail: { slug: string; name: string };
+  Run: { id: string };
+  History: undefined;
+  Billing: undefined;
+};
+
+const Stack = createNativeStackNavigator<RootStackParamList>();
+
+export default function App() {
+  const [initialRoute, setInitialRoute] = useState<keyof RootStackParamList>("Login");
+  useEffect(()=>{ (async()=>{ const t=await getToken(); setInitialRoute(t ? "Apps" : "Login"); })(); },[]);
+  return (
+    <NavigationContainer>
+      <Stack.Navigator initialRouteName={initialRoute}>
+        <Stack.Screen name="Login" component={LoginScreen} />
+        <Stack.Screen name="Register" component={RegisterScreen} />
+        <Stack.Screen name="Apps" component={AppsScreen} />
+        <Stack.Screen name="AppDetail" component={AppDetailScreen} options={({ route }) => ({ title: route.params.name })} />
+        <Stack.Screen name="Run" component={RunScreen} />
+        <Stack.Screen name="History" component={HistoryScreen} />
+        <Stack.Screen name="Billing" component={BillingScreen} />
+      </Stack.Navigator>
+    </NavigationContainer>
+  );
+}
+TSX
+
+# Mobile screens (minimal)
+cat > apps/mobile/src/screens/LoginScreen.tsx <<'"'"'TSX'"'"'
+import React, { useState } from "react";
+import { View, Text, TextInput, Button } from "react-native";
+import { api } from "../api";
+import { setToken } from "../auth";
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+import type { RootStackParamList } from "../../App";
+
+export default function LoginScreen({ navigation }: NativeStackScreenProps<RootStackParamList, "Login">) {
+  const [email,setEmail]=useState(""); const [password,setPassword]=useState(""); const [err,setErr]=useState("");
+  return (
+    <View style={{ padding:16, gap:12 }}>
+      <Text style={{ fontSize:22, fontWeight:"700" }}>Login</Text>
+      <TextInput placeholder="email" autoCapitalize="none" value={email} onChangeText={setEmail} style={{ borderWidth:1, padding:10 }} />
+      <TextInput placeholder="password" secureTextEntry value={password} onChangeText={setPassword} style={{ borderWidth:1, padding:10 }} />
+      {err ? <Text style={{ color:"crimson" }}>{err}</Text> : null}
+      <Button title="Login" onPress={async()=>{ setErr(""); try{ const {token}=await api.login(email,password); await setToken(token); navigation.replace("Apps"); }catch(e:any){ setErr(e.message ?? "Failed"); } }} />
+      <Button title="Create account" onPress={()=>navigation.navigate("Register")} />
+    </View>
+  );
+}
+TSX
+
+cat > apps/mobile/src/screens/RegisterScreen.tsx <<'"'"'TSX'"'"'
+import React, { useState } from "react";
+import { View, Text, TextInput, Button } from "react-native";
+import { api } from "../api";
+import { setToken } from "../auth";
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+import type { RootStackParamList } from "../../App";
+
+export default function RegisterScreen({ navigation }: NativeStackScreenProps<RootStackParamList, "Register">) {
+  const [email,setEmail]=useState(""); const [password,setPassword]=useState(""); const [err,setErr]=useState("");
+  return (
+    <View style={{ padding:16, gap:12 }}>
+      <Text style={{ fontSize:22, fontWeight:"700" }}>Register</Text>
+      <TextInput placeholder="email" autoCapitalize="none" value={email} onChangeText={setEmail} style={{ borderWidth:1, padding:10 }} />
+      <TextInput placeholder="password (min 8)" secureTextEntry value={password} onChangeText={setPassword} style={{ borderWidth:1, padding:10 }} />
+      {err ? <Text style={{ color:"crimson" }}>{err}</Text> : null}
+      <Button title="Create account" onPress={async()=>{ setErr(""); try{ const {token}=await api.register(email,password); await setToken(token); navigation.replace("Apps"); }catch(e:any){ setErr(e.message ?? "Failed"); } }} />
+    </View>
+  );
+}
+TSX
+
+cat > apps/mobile/src/screens/AppsScreen.tsx <<'"'"'TSX'"'"'
+import React, { useEffect, useMemo, useState } from "react";
+import { View, Text, TextInput, Button, Pressable, ScrollView } from "react-native";
+import { api } from "../api";
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+import type { RootStackParamList } from "../../App";
+
+export default function AppsScreen({ navigation }: NativeStackScreenProps<RootStackParamList, "Apps">) {
+  const [apps,setApps]=useState<any[]>([]);
+  const [q,setQ]=useState("");
+  useEffect(()=>{ api.listApps().then(setApps).catch(()=>setApps([])); },[]);
+  const filtered = useMemo(()=>{ const s=q.trim().toLowerCase(); if(!s) return apps; return apps.filter(a => `${a.name} ${a.category} ${a.description}`.toLowerCase().includes(s)); },[apps,q]);
+  return (
+    <View style={{ flex:1, padding:16, gap:12 }}>
+      <Text style={{ fontSize:22, fontWeight:"700" }}>Apps</Text>
+      <View style={{ flexDirection:"row", gap:8 }}>
+        <Button title="History" onPress={()=>navigation.navigate("History")} />
+        <Button title="Billing" onPress={()=>navigation.navigate("Billing")} />
+      </View>
+      <TextInput placeholder="Search..." value={q} onChangeText={setQ} style={{ borderWidth:1, padding:10 }} />
+      <ScrollView contentContainerStyle={{ gap:10 }}>
+        {filtered.map(a => (
+          <Pressable key={a.slug} style={{ borderWidth:1, padding:12, borderRadius:8 }} onPress={()=>navigation.navigate("AppDetail",{slug:a.slug,name:a.name})}>
+            <Text style={{ fontWeight:"700" }}>{a.name}</Text>
+            <Text style={{ color:"#555" }}>{a.category}</Text>
+            <Text style={{ marginTop:6 }}>{a.description}</Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+    </View>
+  );
+}
+TSX
+
+cat > apps/mobile/src/screens/AppDetailScreen.tsx <<'"'"'TSX'"'"'
+import React, { useEffect, useMemo, useState } from "react";
+import { View, Text, TextInput, Button, ScrollView } from "react-native";
+import { api } from "../api";
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+import type { RootStackParamList } from "../../App";
+
+export default function AppDetailScreen({ route, navigation }: NativeStackScreenProps<RootStackParamList, "AppDetail">) {
+  const { slug } = route.params;
+  const [data,setData]=useState<any>(null);
+  const [input,setInput]=useState<Record<string,any>>({});
+  const [err,setErr]=useState("");
+
+  useEffect(()=>{ api.latest(slug).then(setData).catch((e:any)=>setErr(e.message ?? "Failed")); },[slug]);
+
+  const canRun = useMemo(()=> {
+    const fields = data?.version?.inputSchema?.fields ?? [];
+    return fields.every((f:any)=> !f.required || input[f.name]);
+  }, [data, input]);
+
+  if (err) return <View style={{ padding:16 }}><Text style={{ color:"crimson" }}>{err}</Text></View>;
+  if (!data) return <View style={{ padding:16 }}><Text>Loading...</Text></View>;
+
+  const fields = data.version.inputSchema.fields as any[];
+
+  return (
+    <ScrollView contentContainerStyle={{ padding:16, gap:12 }}>
+      <Text style={{ fontWeight:"700" }}>{data.app.description}</Text>
+      {fields.map((f:any)=>(
+        <View key={f.name} style={{ gap:6 }}>
+          <Text style={{ fontWeight:"700" }}>{f.label}{f.required ? " *" : ""}</Text>
+          <TextInput
+            value={input[f.name] ?? ""}
+            onChangeText={(v)=>setInput({ ...input, [f.name]: v })}
+            style={{ borderWidth:1, padding:10 }}
+            multiline={f.type==="textarea"}
+          />
+        </View>
+      ))}
+      <Button title="Run" disabled={!canRun} onPress={async()=>{ setErr(""); try{ const {runId}=await api.createRun(slug,input); navigation.navigate("Run",{id:runId}); }catch(e:any){ setErr(e.message ?? "Failed"); } }} />
+    </ScrollView>
+  );
+}
+TSX
+
+cat > apps/mobile/src/screens/RunScreen.tsx <<'"'"'TSX'"'"'
+import React, { useEffect, useState } from "react";
+import { ScrollView, Text, Button } from "react-native";
+import { api } from "../api";
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+import type { RootStackParamList } from "../../App";
+
+export default function RunScreen({ route, navigation }: NativeStackScreenProps<RootStackParamList, "Run">) {
+  const { id } = route.params;
+  const [run,setRun]=useState<any>(null);
+  const [err,setErr]=useState("");
+
+  useEffect(()=> {
+    let alive=true;
+    const poll=async()=> {
+      try{
+        const r=await api.getRun(id);
+        if(!alive) return;
+        setRun(r);
+        if(r.status==="COMPLETED" || r.status==="FAILED") return;
+        setTimeout(poll, 800);
+      }catch(e:any){ setErr(e.message ?? "Failed"); }
+    };
+    poll();
+    return ()=>{ alive=false; };
+  }, [id]);
+
+  const out = run?.artifacts?.[0]?.content ?? "";
+  return (
+    <ScrollView contentContainerStyle={{ padding:16, gap:12 }}>
+      <Text style={{ fontSize:20, fontWeight:"700" }}>Run</Text>
+      {err ? <Text style={{ color:"crimson" }}>{err}</Text> : null}
+      {run ? (
+        <>
+          <Text><Text style={{ fontWeight:"700" }}>Status:</Text> {run.status}</Text>
+          {run.error ? <Text style={{ color:"crimson" }}>{run.error}</Text> : null}
+          <Text style={{ fontWeight:"700" }}>Output</Text>
+          <Text selectable style={{ borderWidth:1, padding:12, borderRadius:8 }}>{out}</Text>
+          <Button title="Go to History" onPress={()=>navigation.navigate("History")} />
+        </>
+      ) : <Text>Loading...</Text>}
+    </ScrollView>
+  );
+}
+TSX
+
+cat > apps/mobile/src/screens/HistoryScreen.tsx <<'"'"'TSX'"'"'
+import React, { useEffect, useState } from "react";
+import { View, Text, ScrollView, Pressable } from "react-native";
+import { api } from "../api";
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+import type { RootStackParamList } from "../../App";
+
+export default function HistoryScreen({ navigation }: NativeStackScreenProps<RootStackParamList, "History">) {
+  const [items,setItems]=useState<any[]>([]);
+  const [err,setErr]=useState("");
+  useEffect(()=>{ api.history().then(setItems).catch((e:any)=>setErr(e.message ?? "Failed")); },[]);
+  return (
+    <View style={{ flex:1, padding:16, gap:12 }}>
+      <Text style={{ fontSize:22, fontWeight:"700" }}>History</Text>
+      {err ? <Text style={{ color:"crimson" }}>{err}</Text> : null}
+      <ScrollView contentContainerStyle={{ gap:10 }}>
+        {items.map(r => (
+          <Pressable key={r.id} style={{ borderWidth:1, padding:12, borderRadius:8 }} onPress={()=>navigation.navigate("Run",{id:r.id})}>
+            <Text style={{ fontWeight:"700" }}>{r.app?.name}</Text>
+            <Text style={{ color:"#555" }}>{r.status}</Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+    </View>
+  );
+}
+TSX
+
+cat > apps/mobile/src/screens/BillingScreen.tsx <<'"'"'TSX'"'"'
+import React, { useEffect, useState } from "react";
+import { View, Text, Button, Linking } from "react-native";
+import { api } from "../api";
+
+export default function BillingScreen() {
+  const [orgs,setOrgs]=useState<any[]>([]);
+  const [orgId,setOrgId]=useState<string>("");
+  const [err,setErr]=useState("");
+  useEffect(()=>{ api.listOrgs().then((m)=>{ setOrgs(m); const first=m?.[0]?.org?.id; if(first) setOrgId(first); }).catch(()=>{}); },[]);
+  return (
+    <View style={{ padding:16, gap:12 }}>
+      <Text style={{ fontSize:22, fontWeight:"700" }}>Billing</Text>
+      {err ? <Text style={{ color:"crimson" }}>{err}</Text> : null}
+      <Text style={{ color:"#555" }}>Select org in web for now (mobile simplified).</Text>
+      <Button title="Open web billing" onPress={async()=>{ try{ await Linking.openURL("http://localhost:3000/billing"); }catch{} }} />
+      <Text style={{ fontSize:12, color:"#555" }}>Coupons are entered in Stripe checkout.</Text>
+    </View>
+  );
+}
+TSX
+
+# ---------- finish ----------
+npm i >/dev/null 2>&1 || true
+
+echo "✅ Repo created at: $(pwd)"
+echo "Next:"
+echo "  1) cp .env.example .env  (fill keys)"
+echo "  2) docker compose -f infra/docker-compose.yml up -d"
+echo "  3) npm run prisma:gen && npm run db:migrate && npm run db:seed"
+echo "  4) Start API:   (cd apps/api && npm i && npm run dev)"
+echo "  5) Start Web:   (cd apps/web && npm i && cp .env.local.example .env.local && npm run dev)"
+echo "  6) Mobile:      (cd apps/mobile && npm i && npm run start)"
+'
